@@ -1,0 +1,28 @@
+# PlatformIO (ESP32)
+.pio/
+.vscode/
+
+# Flutter & Dart
+build/
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+*.apk
+*.aab
+*.ipa
+
+# Android / Gradle
+android/.gradle/
+android/captures/
+android/gradlew
+android/gradlew.bat
+android/local.properties
+**/android/app/debug
+**/android/app/profile
+**/android/app/release
+
+# File Sistem Operasi
+.DS_Store
+Thumbs.db
+desktop.ini
