@@ -13,28 +13,43 @@
 #include <time.h>
 #include <stdarg.h>
 
-// Kredensial TIDAK ditulis di sini. Salin secrets.example.h -> secrets.h lalu isi.
-// secrets.h sudah masuk .gitignore sehingga tidak ikut ter-upload ke GitHub.
-#include "secrets.h"
+// Rahasia disimpan di secrets.h yang TIDAK ikut di-commit.
+// Salin secrets.example.h menjadi secrets.h lalu isi nilainya.
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #error "secrets.h tidak ditemukan. Salin secrets.example.h menjadi secrets.h lalu isi SECRET_AP_PASS."
+#endif
+
+// Password hotspot wajib diisi (minimal 8 karakter, syarat WPA2).
+static_assert(sizeof(SECRET_AP_PASS) >= 9, "Isi SECRET_AP_PASS di secrets.h (minimal 8 karakter)");
+
+// Default MQTT bersifat opsional: bila tidak ada di secrets.h, dianggap kosong.
+#ifndef SECRET_MQTT_HOST
+  #define SECRET_MQTT_HOST ""
+#endif
+#ifndef SECRET_MQTT_PORT
+  #define SECRET_MQTT_PORT "8883"
+#endif
+#ifndef SECRET_MQTT_USER
+  #define SECRET_MQTT_USER ""
+#endif
+#ifndef SECRET_MQTT_PASS
+  #define SECRET_MQTT_PASS ""
+#endif
+#ifndef SECRET_MQTT_PREFIX
+  #define SECRET_MQTT_PREFIX ""
+#endif
 
 /*
-  RINGKASAN OPTIMASI (dibanding versi sebelumnya)
-  1. Auto-stop pompa pakai esp_timer -> tetap mati tepat waktu walau loop() sedang
-     terblok (cek internet / TLS handshake bisa makan puluhan detik).
-  2. Ring buffer log pakai char[] statis + spinlock (tanpa String, aman dari task BLE/WiFi).
-  3. Tanpa String di jalur panas: callback MQTT, status publish, hitung alarm berikutnya.
-  4. getLocalTime() (blok 10 ms tiap loop saat belum sync) diganti time()+localtime_r().
-  5. delay(10) di akhir loop -> CPU idle, hemat daya, modem sleep efektif.
-  6. Buffer MQTT 1536 byte (10 jadwal bisa melebihi 1024 -> publish gagal diam-diam).
-  7. Parse JSON langsung dari payload (tanpa salin ke String), validasi sebelum menimpa jadwal.
-  8. /wifi: balas HTTP dulu baru ganti WiFi (respons tidak hilang). OTA: pompa dimatikan.
-  9. Debounce tombol, fallback NTP server, socket timeout MQTT 5 dtk, clientId tetap.
-  10. Kredensial dipindah ke secrets.h; custom MAC bisa diubah dari app via POST /mac.
+  PANTAS - Penyiraman Tanaman Otomatis (ESP32 Firmware)
+  Konfigurasi WiFi, Custom MAC, dan Broker MQTT sepenuhnya dinamis via NVS
+  dan dapat diatur langsung dari aplikasi Android (In-App Developer Mode).
 */
 
 // --- 1. KONFIGURASI DEFAULT & PIN ---
 const char* DEV_AP_SSID  = "ESP32_Dev_Mode";
-const char* DEV_AP_PASS  = SECRET_AP_PASS; // minimal 8 karakter (syarat WPA2)
+const char* DEV_AP_PASS  = SECRET_AP_PASS; // dari secrets.h
 const char* BLE_DEV_NAME = "ESP32_Siram_BLE";
 
 // UUID BLE Service & Characteristic untuk Trigger Mode AP
@@ -42,7 +57,7 @@ const char* BLE_DEV_NAME = "ESP32_Siram_BLE";
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 
 const int PIN_RELAY         = 26;
-const int PIN_RESET_WIFI    = 0;  // Tombol BOOT (klik singkat = AP Dev, tahan 3 dtk = reset WiFi)
+const int PIN_RESET_WIFI    = 0;  // Tombol BOOT (klik singkat = AP Dev, tahan 3 dtk = reset WiFi & MQTT)
 const int PIN_LED_BUILTIN   = 2;
 const bool RELAY_ACTIVE_LOW = true;
 
@@ -94,13 +109,16 @@ void logMsg(const char* format, ...) {
   portEXIT_CRITICAL(&logMux);
 }
 
-// --- 3. VARIABEL KONFIGURASI (DISIMPAN DI NVS, DEFAULT DARI secrets.h) ---
+// --- 3. VARIABEL KONFIGURASI (DISIMPAN DI NVS) ---
+// Nilai awal MQTT diambil dari secrets.h (boleh kosong). Nilai yang tersimpan di NVS
+// (diatur lewat Developer Mode) selalu diprioritaskan atas nilai dari secrets.h.
 // custom_mac_str kosong = pakai MAC bawaan pabrik (tidak ada clone).
+// user/pass dibuat 64 byte agar password broker yang panjang tidak terpotong.
 char custom_mac_str[20] = "";
 char mqtt_server[64]    = SECRET_MQTT_HOST;
 char mqtt_port_str[8]   = SECRET_MQTT_PORT;
-char mqtt_user[32]      = SECRET_MQTT_USER;
-char mqtt_pass[32]      = SECRET_MQTT_PASS;
+char mqtt_user[64]      = SECRET_MQTT_USER;
+char mqtt_pass[64]      = SECRET_MQTT_PASS;
 char topic_prefix[32]   = SECRET_MQTT_PREFIX;
 
 // Multi-WiFi (Utama & Cadangan)
@@ -232,8 +250,6 @@ void setupBLETrigger() {
 }
 
 // --- CUSTOM MAC ---
-// Parse "AA:BB:CC:DD:EE:FF" (atau pakai '-') -> 6 byte.
-// Ditolak: format salah, 00:00:00:00:00:00, dan MAC multicast (byte pertama ganjil).
 bool parseMacStr(const char* in, uint8_t out[6]) {
   if (!in) return false;
   char tmp[20];
@@ -255,9 +271,8 @@ bool parseMacStr(const char* in, uint8_t out[6]) {
   return true;
 }
 
-// Harus dipanggil SETELAH WiFi.mode(...) dan SEBELUM WiFi.begin(...)
 void applyCloneMac(const char* macStr) {
-  if (!macStr || !macStr[0]) return; // kosong = MAC bawaan pabrik
+  if (!macStr || !macStr[0]) return;
   uint8_t m[6];
   if (!parseMacStr(macStr, m)) {
     logMsg("[MAC CLONE] Format tidak valid di NVS: '%s' -> diabaikan\n", macStr);
@@ -316,7 +331,6 @@ void publishDaftarJadwal() {
   }
 }
 
-// Parse langsung dari buffer (tanpa salin ke String). Jadwal lama tidak disentuh bila JSON tidak valid.
 bool parseDaftarJadwalJson(const char* json, size_t len) {
   JsonDocument doc;
   if (deserializeJson(doc, json, len)) return false;
@@ -347,46 +361,47 @@ bool parseDaftarJadwalJson(const char* json, size_t len) {
   return true;
 }
 
-// Tulis jadwal berikutnya ke buffer 'out' (tanpa String)
+// Jadwal aktif terdekat. Contoh keluaran: "07:00" (hari ini) atau "Sen 07:00" (hari lain).
+// Mencari sampai 7 hari ke depan (termasuk hari yang sama minggu depan).
 void hitungJadwalBerikutnya(const struct tm* t, bool validTime, char* out, size_t outLen) {
   strlcpy(out, "-", outLen);
   if (jumlahJadwal == 0) return;
 
+  static const char* const namaHari[] = {"Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"};
   int bestSelisih = 999999;
-  int bestIdx = -1;
+  int bestIdx     = -1;
+  int bestOffset  = 0;
+  int bestDay     = 0;
 
   for (int i = 0; i < jumlahJadwal; i++) {
     if (!jadwalList[i].on) continue;
-    if (!validTime) {
+    if (!validTime) {            // waktu belum sinkron: tampilkan saja jadwal aktif pertama
       if (bestIdx == -1) bestIdx = i;
       continue;
     }
-    int nowWday = t->tm_wday;
-    int nowMins = t->tm_hour * 60 + t->tm_min;
-    int schMins = jadwalList[i].jam * 60 + jadwalList[i].menit;
 
-    if (jadwalList[i].hari == 0) {
-      int diff = schMins - nowMins;
-      if (diff <= 0) diff += 1440;
-      if (diff < bestSelisih) { bestSelisih = diff; bestIdx = i; }
-    } else {
-      for (int offset = 0; offset < 7; offset++) {
-        int checkDay = (nowWday + offset) % 7;
-        if ((jadwalList[i].hari & (1 << checkDay)) != 0) {
-          int diff = offset * 1440 + (schMins - nowMins);
-          if (diff <= 0) continue;
-          if (diff < bestSelisih) { bestSelisih = diff; bestIdx = i; }
-          break;
-        }
+    const int nowMins = t->tm_hour * 60 + t->tm_min;
+    const int schMins = jadwalList[i].jam * 60 + jadwalList[i].menit;
+
+    for (int offset = 0; offset <= 7; offset++) {
+      const int day = (t->tm_wday + offset) % 7;
+      const bool cocok = (jadwalList[i].hari == 0) || ((jadwalList[i].hari >> day) & 1);
+      if (!cocok) continue;
+      const int diff = offset * 1440 + (schMins - nowMins);
+      if (diff <= 0) continue;   // sudah lewat
+      if (diff < bestSelisih) {
+        bestSelisih = diff;
+        bestIdx     = i;
+        bestOffset  = offset;
+        bestDay     = day;
       }
+      break;                     // kemunculan terdekat untuk jadwal ini
     }
   }
   if (bestIdx == -1) return;
 
-  static const char* const namaHari[] = {"Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"};
-  if (validTime && bestSelisih >= 1440) {
-    int targetDay = (t->tm_wday + (bestSelisih / 1440)) % 7;
-    snprintf(out, outLen, "%s %02d:%02d", namaHari[targetDay], jadwalList[bestIdx].jam, jadwalList[bestIdx].menit);
+  if (validTime && bestOffset > 0) {
+    snprintf(out, outLen, "%s %02d:%02d", namaHari[bestDay], jadwalList[bestIdx].jam, jadwalList[bestIdx].menit);
   } else {
     snprintf(out, outLen, "%02d:%02d", jadwalList[bestIdx].jam, jadwalList[bestIdx].menit);
   }
@@ -427,7 +442,6 @@ void sambungkanKeWifiTerpilih(int nomor) {
   WiFi.disconnect(false, false);
   delay(200);
 
-  // DNS publik diset sebelum WiFi.begin() agar tidak memicu loop GOT_IP
   WiFi.config(INADDR_NONE, INADDR_NONE, INADDR_NONE, IPAddress(8, 8, 8, 8), IPAddress(1, 1, 1, 1));
 
   if (pass->length() > 0) {
@@ -437,8 +451,6 @@ void sambungkanKeWifiTerpilih(int nomor) {
   }
 }
 
-// Dipanggil tiap kali konek MQTT/TLS gagal padahal WiFi & internet OK.
-// Setelah MQTT_GAGAL_PINDAH_WIFI kali berturut-turut -> coba WiFi satunya (jika ada 2 WiFi).
 void catatGagalMqtt() {
   mqttGagalBeruntun++;
   const bool dua = (wifi1_ssid.length() > 0 && wifi2_ssid.length() > 0);
@@ -446,7 +458,7 @@ void catatGagalMqtt() {
   if (dua && mqttGagalBeruntun >= MQTT_GAGAL_PINDAH_WIFI) {
     logMsg("[WIFI] MQTT tidak bisa konek lewat WiFi ini -> pindah WiFi\n");
     indeksWifiAktif = (indeksWifiAktif == 1) ? 2 : 1;
-    sambungkanKeWifiTerpilih(indeksWifiAktif); // juga mereset mqttGagalBeruntun
+    sambungkanKeWifiTerpilih(indeksWifiAktif);
   }
 }
 
@@ -457,7 +469,6 @@ void setRelay(bool nyala) {
   logMsg("%s", nyala ? "[POMPA] MENYALA\n" : "[POMPA] MATI\n");
 }
 
-// Dipanggil oleh esp_timer (task terpisah) -> pompa tetap mati walau loop() sedang terblok
 static void pumpTimerCb(void*) {
   digitalWrite(PIN_RELAY, RELAY_ACTIVE_LOW ? HIGH : LOW);
   pompaMenyala = false;
@@ -471,7 +482,7 @@ void mulaiPenyiraman(int detik) {
   waktuMulaiSiram = millis();
   setRelay(true);
   if (pumpTimer) {
-    esp_timer_stop(pumpTimer); // abaikan error bila belum berjalan
+    esp_timer_stop(pumpTimer);
     esp_timer_start_once(pumpTimer, (uint64_t)detik * 1000000ULL);
   }
 }
@@ -509,25 +520,28 @@ void setupDevEndpoints() {
     devServer.on("/info", HTTP_GET, []() {
       devApStartMs = millis();
       JsonDocument doc;
-      doc["wifi_status"] = (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : "DISCONNECTED";
+      doc["wifi_status"]    = (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : "DISCONNECTED";
       doc["connected_ssid"] = WiFi.SSID();
-      doc["ip"] = WiFi.localIP().toString();
-      doc["rssi"] = WiFi.RSSI();
-      doc["internet"] = internetBebas;
-      doc["mqtt"] = client.connected();
-      doc["mac"] = WiFi.macAddress();          // MAC STA yang sedang aktif
-      doc["mac_custom"] = custom_mac_str;      // kosong = MAC bawaan pabrik
-      doc["w1_ssid"] = wifi1_ssid;
-      doc["w2_ssid"] = wifi2_ssid;
-      doc["free_heap"] = ESP.getFreeHeap();
-      doc["max_alloc"] = ESP.getMaxAllocHeap();
-      doc["uptime_sec"] = millis() / 1000;
+      doc["ip"]             = WiFi.localIP().toString();
+      doc["rssi"]           = WiFi.RSSI();
+      doc["internet"]       = internetBebas;
+      doc["mqtt"]           = client.connected();
+      doc["mqtt_host"]      = mqtt_server;
+      doc["mqtt_port"]      = atoi(mqtt_port_str);
+      doc["mqtt_user"]      = mqtt_user;
+      doc["mqtt_prefix"]    = topic_prefix;
+      doc["mac"]            = WiFi.macAddress();
+      doc["mac_custom"]     = custom_mac_str;
+      doc["w1_ssid"]        = wifi1_ssid;
+      doc["w2_ssid"]        = wifi2_ssid;
+      doc["free_heap"]      = ESP.getFreeHeap();
+      doc["max_alloc"]      = ESP.getMaxAllocHeap();
+      doc["uptime_sec"]     = millis() / 1000;
       String out;
       serializeJson(doc, out);
       devServer.send(200, "application/json", out);
     });
 
-    // Dibangun manual (tanpa JsonDocument) agar tidak menggandakan memori ~5 KB
     devServer.on("/logs", HTTP_GET, []() {
       devApStartMs = millis();
       uint8_t head, count;
@@ -574,7 +588,7 @@ void setupDevEndpoints() {
           pass = "";
         } else {
           const char* p = doc[kPass] | "";
-          if (*p) pass = p;
+          if (*p) pass = p;   // password kosong = tidak diubah
         }
       };
       terapkan("w1_ssid", "w1_pass", "w1_open", wifi1_ssid, wifi1_pass);
@@ -583,14 +597,65 @@ void setupDevEndpoints() {
       simpanWifiKeNVS();
       indeksWifiAktif = (wifi1_ssid.length() > 0) ? 1 : 2;
 
-      // Balas dulu, baru ganti WiFi -> respons tidak hilang saat radio STA di-restart
       devServer.send(200, "application/json", "{\"ok\":true,\"msg\":\"WiFi tersimpan & menyambung\"}");
       sambungkanKeWifiTerpilih(indeksWifiAktif);
     });
 
-    // Ubah / reset custom MAC.
-    //   {"mac":"02:AB:CD:12:34:56"} -> simpan ke NVS lalu restart
-    //   {"reset":true}              -> hapus custom MAC (pakai MAC pabrik) lalu restart
+    // Simpan konfigurasi Broker MQTT & Topic Prefix ke NVS
+    devServer.on("/mqtt", HTTP_POST, []() {
+      devApStartMs = millis();
+      JsonDocument doc;
+      if (deserializeJson(doc, devServer.arg("plain"))) {
+        devServer.send(400, "application/json", "{\"ok\":false,\"msg\":\"JSON tidak valid\"}");
+        return;
+      }
+
+      String h   = doc["mqtt_host"]   | "";
+      int    prt = doc["mqtt_port"]   | 8883;
+      String u   = doc["mqtt_user"]   | "";
+      const char* pNew = doc["mqtt_pass"] | "";   // kosong / tidak dikirim = pertahankan password lama
+      String pfx = doc["mqtt_prefix"] | "";
+
+      h.trim();
+      u.trim();
+      pfx.trim();
+      while (pfx.startsWith("/")) pfx.remove(0, 1);
+      while (pfx.endsWith("/"))   pfx.remove(pfx.length() - 1);
+
+      if (h.length() == 0 || pfx.length() == 0) {
+        devServer.send(400, "application/json", "{\"ok\":false,\"msg\":\"Host dan Topic Prefix wajib diisi\"}");
+        return;
+      }
+
+      char portBuf[8];
+      snprintf(portBuf, sizeof(portBuf), "%d", constrain(prt, 1, 65535));
+
+      strlcpy(mqtt_server,   h.c_str(),   sizeof(mqtt_server));
+      strlcpy(mqtt_port_str, portBuf,     sizeof(mqtt_port_str));
+      strlcpy(mqtt_user,     u.c_str(),   sizeof(mqtt_user));
+      if (*pNew) strlcpy(mqtt_pass, pNew, sizeof(mqtt_pass));
+      strlcpy(topic_prefix,  pfx.c_str(), sizeof(topic_prefix));
+      updateTopics();
+
+      preferences.begin("siram_cfg", false);
+      preferences.putString("mqtt_srv", mqtt_server);
+      preferences.putString("mqtt_prt", mqtt_port_str);
+      preferences.putString("mqtt_usr", mqtt_user);
+      preferences.putString("mqtt_pwd", mqtt_pass);
+      preferences.putString("mqtt_pfx", topic_prefix);
+      preferences.end();
+
+      logMsg("[MQTT NVS] Broker diperbarui -> %s:%s (prefix: %s)\n",
+             mqtt_server, mqtt_port_str, topic_prefix);
+
+      client.disconnect();
+      client.setServer(mqtt_server, atoi(mqtt_port_str));
+      mqttGagalBeruntun = 0;
+      lastMqttReconnect = 0; // langsung coba konek pada iterasi loop berikutnya
+
+      devServer.send(200, "application/json", "{\"ok\":true,\"msg\":\"Konfigurasi MQTT tersimpan\"}");
+    });
+
     devServer.on("/mac", HTTP_POST, []() {
       devApStartMs = millis();
       JsonDocument doc;
@@ -647,13 +712,13 @@ void setupDevEndpoints() {
       HTTPUpload& upload = devServer.upload();
       if (upload.status == UPLOAD_FILE_START) {
         devApStartMs = millis();
-        hentikanPenyiraman(); // pastikan pompa mati selama update
+        hentikanPenyiraman();
         logMsg("[OTA] Mulai menerima firmware: %s\n", upload.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           Update.printError(Serial);
         }
       } else if (upload.status == UPLOAD_FILE_WRITE) {
-        devApStartMs = millis(); // upload besar jangan kena timeout AP
+        devApStartMs = millis();
         if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
           Update.printError(Serial);
         }
@@ -683,7 +748,7 @@ void aktifkanDevAP() {
   }
   WiFi.mode(WIFI_AP_STA);
   esp_wifi_set_ps(WIFI_PS_NONE);
-  WiFi.softAP(DEV_AP_SSID, DEV_AP_PASS, 1, 0, 2); // maks 2 klien -> hemat RAM
+  WiFi.softAP(DEV_AP_SSID, DEV_AP_PASS, 1, 0, 2);
   delay(100);
   setupDevEndpoints();
   devApStartMs = millis();
@@ -694,7 +759,7 @@ void aktifkanDevAP() {
 
 void matikanDevAP() {
   if (!devApAktif) return;
-  devServer.close(); // Tutup soket server lokal untuk membebaskan RAM
+  devServer.close();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   esp_wifi_set_ps(WiFi.status() == WL_CONNECTED ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
@@ -746,12 +811,11 @@ void updateStatusLED(unsigned long sekarangMs) {
   digitalWrite(PIN_LED_BUILTIN, (siklusNormal < 100) ? HIGH : LOW);
 }
 
-// --- CALLBACK MQTT (tanpa String, tanpa salinan payload besar) ---
+// --- CALLBACK MQTT ---
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   logMsg("[MQTT] %s : %.*s\n", topic, (int)(length < 80 ? length : 80), (const char*)payload);
 
   if (topic_jadwal_set.equals(topic)) {
-    // Parse selesai SEBELUM publish (publish memakai buffer yang sama dengan payload)
     if (parseDaftarJadwalJson((const char*)payload, length)) {
       simpanDaftarJadwalKeNVS();
       publishDaftarJadwal();
@@ -761,7 +825,6 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     return;
   }
 
-  // Perintah pendek: salin ke buffer kecil + trim
   char msg[16];
   size_t n = (length < sizeof(msg) - 1) ? length : sizeof(msg) - 1;
   memcpy(msg, payload, n);
@@ -783,15 +846,15 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
 void setup() {
   Serial.begin(115200);
-  setCpuFrequencyMhz(80); // Hemat daya & suhu dingin saat standby
+  delay(300);
+  Serial.println("\n=== PANTAS ESP32 BOOTING ===");
+  setCpuFrequencyMhz(80);
 
-  // Level diset dulu sebelum pinMode agar relay tidak sempat menyala (glitch saat boot)
   digitalWrite(PIN_RELAY, RELAY_ACTIVE_LOW ? HIGH : LOW);
   pinMode(PIN_RELAY, OUTPUT);
   pinMode(PIN_RESET_WIFI, INPUT_PULLUP);
   pinMode(PIN_LED_BUILTIN, OUTPUT);
 
-  // Timer auto-stop pompa (harus dibuat sebelum hentikanPenyiraman/mulaiPenyiraman)
   esp_timer_create_args_t targs = {};
   targs.callback = pumpTimerCb;
   targs.name = "pump_stop";
@@ -803,7 +866,6 @@ void setup() {
     digitalWrite(PIN_LED_BUILTIN, LOW);  delay(100);
   }
 
-  // Event diagnostic WiFi (tanpa memanggil WiFi.config di dalam event agar tidak looping)
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
     if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
       logMsg("[WIFI ERR] Gagal/Putus, kode alasan: %d\n", (int)info.wifi_sta_disconnected.reason);
@@ -815,7 +877,7 @@ void setup() {
     }
   });
 
-  // 1. Muat konfigurasi dari NVS (default dari secrets.h bila belum ada di NVS)
+  // 1. Muat konfigurasi dari NVS (jika belum ada: pakai default dari secrets.h, bisa kosong)
   preferences.begin("siram_cfg", true);
   manualDurasiDetik   = preferences.getInt("man_dur", 30);
   durasiBerjalanDetik = manualDurasiDetik;
@@ -845,14 +907,14 @@ void setup() {
   updateTopics();
 
   if (mqtt_server[0] == 0 || topic_prefix[0] == 0) {
-    logMsg("[INIT] MQTT belum dikonfigurasi (isi secrets.h) -> MQTT dilewati\n");
+    logMsg("[INIT] MQTT belum dikonfigurasi -> atur via Developer Mode\n");
   }
 
   // 2. Mode WIFI_STA secara default
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
-  applyCloneMac(custom_mac_str); // kosong = MAC bawaan
+  applyCloneMac(custom_mac_str);
 
   // 3. Aktifkan BLE Trigger
   setupBLETrigger();
@@ -866,13 +928,13 @@ void setup() {
     aktifkanDevAP();
   }
 
-  // 5. Konfigurasi NTP (3 server cadangan) & TLS MQTT
+  // 5. Konfigurasi NTP & TLS MQTT
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer1, ntpServer2, ntpServer3);
   espClient.setInsecure();
   espClient.setHandshakeTimeout(15);
-  client.setBufferSize(1536);   // 10 jadwal bisa > 1024 byte
+  client.setBufferSize(1536);
   client.setKeepAlive(60);
-  client.setSocketTimeout(5);   // default 15 dtk -> loop tidak terblok lama saat broker diam
+  client.setSocketTimeout(5);
   client.setServer(mqtt_server, atoi(mqtt_port_str));
   client.setCallback(mqttCallback);
 }
@@ -923,7 +985,7 @@ void loop() {
     sambungkanKeWifiTerpilih(indeksWifiAktif);
   }
 
-  // --- B. TOMBOL BOOT: KLIK SINGKAT = AP DEV | TAHAN 3 DETIK = HAPUS WIFI ---
+  // --- B. TOMBOL BOOT: KLIK SINGKAT = AP DEV | TAHAN 3 DETIK = RESET WIFI & MQTT ---
   if (digitalRead(PIN_RESET_WIFI) == LOW) {
     if (waktuTombolDitekan == 0) {
       waktuTombolDitekan = sekarangMs;
@@ -935,6 +997,11 @@ void loop() {
       preferences.remove("w1_pass");
       preferences.remove("w2_ssid");
       preferences.remove("w2_pass");
+      preferences.remove("mqtt_srv");
+      preferences.remove("mqtt_prt");
+      preferences.remove("mqtt_usr");
+      preferences.remove("mqtt_pwd");
+      preferences.remove("mqtt_pfx");   // setelah restart kembali ke default secrets.h
       preferences.end();
       delay(800);
       ESP.restart();
@@ -942,7 +1009,7 @@ void loop() {
   } else {
     if (waktuTombolDitekan > 0) {
       unsigned long lama = sekarangMs - waktuTombolDitekan;
-      if (lama >= 40 && lama < 1500) { // >=40 ms: debounce
+      if (lama >= 40 && lama < 1500) {
         if (devApAktif) matikanDevAP();
         else aktifkanDevAP();
       }
@@ -951,7 +1018,6 @@ void loop() {
   }
 
   // --- C. PENGAMAN DURASI POMPA ---
-  // Jalur utama: esp_timer (pumpTimerCb). Di sini hanya logging + fallback.
   if (autoStopFlag) {
     autoStopFlag = false;
     durasiAktifMs = 0;
@@ -961,10 +1027,10 @@ void loop() {
     hentikanPenyiraman();
   }
 
-  // --- D. WAKTU (tanpa blok) & CEK MULTI-JADWAL ---
+  // --- D. WAKTU & CEK MULTI-JADWAL ---
   time_t nowT = time(nullptr);
   localtime_r(&nowT, &timeinfo);
-  waktuTersinkron = (timeinfo.tm_year >= (2024 - 1900)); // belum sync NTP -> tahun 1970
+  waktuTersinkron = (timeinfo.tm_year >= (2024 - 1900));
 
   if (waktuTersinkron) {
     int kunciSekarang = (timeinfo.tm_wday * 1440) + (timeinfo.tm_hour * 60) + timeinfo.tm_min;
@@ -993,7 +1059,7 @@ void loop() {
     }
   }
 
-  // --- E. KONEKSI MQTT TLS (HANYA JIKA INTERNET BEBAS & MQTT SUDAH DIKONFIGURASI) ---
+  // --- E. KONEKSI MQTT TLS ---
   const bool mqttSiap = (mqtt_server[0] != 0 && topic_prefix[0] != 0);
   if (terhubung && mqttSiap) {
     if (!client.connected()) {
@@ -1015,7 +1081,6 @@ void loop() {
             char clientId[24];
             snprintf(clientId, sizeof(clientId), "ESP32_Siram_%08lX", (unsigned long)ESP.getEfuseMac());
 
-            // CPU 160 MHz sementara agar TLS handshake cepat & tidak timeout
             setCpuFrequencyMhz(160);
             bool ok = (strlen(mqtt_user) > 0)
                 ? client.connect(clientId, mqtt_user, mqtt_pass)
@@ -1084,6 +1149,5 @@ void loop() {
            client.connected() ? "ONLINE" : "OFFLINE");
   }
 
-  // Beri waktu idle task: CPU turun, modem sleep efektif, watchdog aman
   delay(10);
 }

@@ -135,7 +135,7 @@ class PenyiramanApp extends StatelessWidget {
           onSurface: const Color(0xFFE2E8F0),
         );
     return MaterialApp(
-      title: 'Siram Otomatis',
+      title: 'PANTAS',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
@@ -177,7 +177,7 @@ class PenyiramanApp extends StatelessWidget {
 }
 
 // ============================================================================
-// Splash / Loading screen (siluet logo KKN-M Gondoarum)
+// Splash / Loading screen
 // ============================================================================
 
 class SplashPage extends StatefulWidget {
@@ -253,7 +253,6 @@ class _SplashPageState extends State<SplashPage>
               builder: (context, _) {
                 final t = Curves.easeInOutCubic.transform(_c.value);
                 final fadeIn = (_c.value / 0.2).clamp(0.0, 1.0);
-                // sapuan dari bawah ke atas
                 final s1 = (t * 1.25).clamp(0.0, 1.0);
                 final s0 = (t * 1.25 - 0.25).clamp(0.0, 1.0);
                 final glow = _c.value > 0.8 ? (_c.value - 0.8) / 0.2 : 0.0;
@@ -270,13 +269,11 @@ class _SplashPageState extends State<SplashPage>
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              // siluet redup (kerangka)
                               Image.asset(
                                 _logo,
                                 color: alpha(kEmerald, 0.12),
                                 colorBlendMode: BlendMode.srcIn,
                               ),
-                              // siluet menyala, terungkap bertahap
                               ShaderMask(
                                 blendMode: BlendMode.dstIn,
                                 shaderCallback: (rect) => LinearGradient(
@@ -314,20 +311,20 @@ class _SplashPageState extends State<SplashPage>
                         child: Column(
                           children: [
                             const Text(
-                              'Siram Otomatis',
+                              'PANTAS',
                               style: TextStyle(
-                                fontSize: 22,
+                                fontSize: 24,
                                 fontWeight: FontWeight.w800,
-                                letterSpacing: 1.2,
+                                letterSpacing: 2.0,
                               ),
                             ),
                             const SizedBox(height: 6),
                             Text(
-                              'KKN-M Gondoarum',
+                              'Penyiraman Tanaman Otomatis',
                               style: TextStyle(
                                 color: alpha(Colors.white, 0.55),
                                 fontSize: 13,
-                                letterSpacing: 2,
+                                letterSpacing: 1.2,
                               ),
                             ),
                           ],
@@ -494,7 +491,7 @@ class PumpController extends ChangeNotifier {
   bool hasData = false;
   String jamEsp = '--:--:--';
   String nextInfo = '-';
-  int durasi = 30; // durasi siraman yang sedang / akan berjalan
+  int durasi = 30;
   int? rssi;
 
   // Durasi siram manual
@@ -581,7 +578,6 @@ class PumpController extends ChangeNotifier {
     await _teardown();
     _manualDisconnect = false;
 
-    // Belum ada konfigurasi: jangan mencoba konek.
     if (!cfg.isConfigured) {
       _setState(
         ConnState.notConfigured,
@@ -720,9 +716,7 @@ class PumpController extends ChangeNotifier {
         _stopCountdown();
       }
       _notify();
-    } catch (_) {
-      // payload tidak valid: abaikan
-    }
+    } catch (_) {}
   }
 
   void _parseDaftar(String text) {
@@ -842,7 +836,7 @@ class _HomePageState extends State<HomePage> {
   int _tab = 0;
 
   static const _titles = [
-    'Siram Otomatis',
+    'PANTAS',
     'Jadwal Penyiraman',
     'Pengaturan',
     'Developer',
@@ -2151,7 +2145,6 @@ class _SettingsTabState extends State<SettingsTab> {
   late final TextEditingController _host = TextEditingController(
     text: widget.ctrl.cfg.host,
   );
-  // Port dikosongkan jika belum ada konfigurasi tersimpan.
   late final TextEditingController _port = TextEditingController(
     text: widget.ctrl.cfg.host.isEmpty ? '' : widget.ctrl.cfg.port.toString(),
   );
@@ -2218,7 +2211,6 @@ class _SettingsTabState extends State<SettingsTab> {
   String? _required(String? v, String name) =>
       (v == null || v.trim().isEmpty) ? '$name wajib diisi' : null;
 
-  /// Reset ke default = semua field kosong.
   void _reset() {
     setState(() {
       _host.clear();
@@ -2391,7 +2383,7 @@ class _SettingsTabState extends State<SettingsTab> {
                       child: Column(
                         children: [
                           Text(
-                            'Siram Otomatis · KKN-M Gondoarum',
+                            'PANTAS · Penyiraman Tanaman Otomatis',
                             style: TextStyle(
                               color: alpha(Colors.white, 0.45),
                               fontSize: 12,
@@ -2488,6 +2480,17 @@ class _DeveloperTabState extends State<DeveloperTab> {
   String? _wifiMsg;
   bool _wifiOk = false;
 
+  // --- Kartu 2B: Broker MQTT ESP32 ---
+  final _mHost = TextEditingController();
+  final _mPort = TextEditingController(text: '8883');
+  final _mUser = TextEditingController();
+  final _mPass = TextEditingController();
+  final _mPrefix = TextEditingController();
+  bool _mShowPass = false;
+  bool _mqttBusy = false;
+  String? _mqttMsg;
+  bool _mqttOk = false;
+
   // --- Kartu 3: Custom MAC ---
   final _macC = TextEditingController();
   bool _macBusy = false;
@@ -2516,7 +2519,6 @@ class _DeveloperTabState extends State<DeveloperTab> {
   @override
   void didUpdateWidget(covariant DeveloperTab old) {
     super.didUpdateWidget(old);
-    // Hentikan polling saat tab disembunyikan, lanjutkan saat kembali
     if (old.active && !widget.active) {
       _resumePolling = _polling;
       _stopPolling();
@@ -2534,6 +2536,11 @@ class _DeveloperTabState extends State<DeveloperTab> {
     _w1p.dispose();
     _w2s.dispose();
     _w2p.dispose();
+    _mHost.dispose();
+    _mPort.dispose();
+    _mUser.dispose();
+    _mPass.dispose();
+    _mPrefix.dispose();
     _macC.dispose();
     super.dispose();
   }
@@ -2641,7 +2648,6 @@ class _DeveloperTabState extends State<DeveloperTab> {
       final useWithoutResponse =
           !ch.properties.write && ch.properties.writeWithoutResponse;
       await ch.write(utf8.encode(cmd), withoutResponse: useWithoutResponse);
-      // Beri jeda 400ms agar paket GATT terkirim tuntas sebelum disconnect()
       await Future.delayed(const Duration(milliseconds: 400));
 
       if (mounted) {
@@ -2693,9 +2699,7 @@ class _DeveloperTabState extends State<DeveloperTab> {
         }
         return;
       }
-    } catch (_) {
-      // lanjut ke BLE
-    }
+    } catch (_) {}
     if (mounted) setState(() => _bleBusy = false);
     await _bleSend('AP_OFF');
   }
@@ -2728,6 +2732,18 @@ class _DeveloperTabState extends State<DeveloperTab> {
         }
         if (_w2s.text.isEmpty && m['w2_ssid'] != null) {
           _w2s.text = m['w2_ssid'].toString();
+        }
+        if (_mHost.text.isEmpty && m['mqtt_host'] != null) {
+          _mHost.text = m['mqtt_host'].toString();
+        }
+        if (m['mqtt_port'] != null) {
+          _mPort.text = m['mqtt_port'].toString();
+        }
+        if (_mUser.text.isEmpty && m['mqtt_user'] != null) {
+          _mUser.text = m['mqtt_user'].toString();
+        }
+        if (_mPrefix.text.isEmpty && m['mqtt_prefix'] != null) {
+          _mPrefix.text = m['mqtt_prefix'].toString();
         }
       });
     } catch (e) {
@@ -2793,20 +2809,95 @@ class _DeveloperTabState extends State<DeveloperTab> {
     }
   }
 
+  // ------------------------------------------------------- Broker MQTT ----
+
+  void _copyMqttFromApp() {
+    final appCfg = widget.ctrl.cfg;
+    if (!appCfg.isConfigured) {
+      _toast('Isi dulu koneksi MQTT di tab Pengaturan aplikasi');
+      return;
+    }
+    setState(() {
+      _mHost.text = appCfg.host;
+      _mPort.text = appCfg.port.toString();
+      _mUser.text = appCfg.username;
+      _mPass.text = appCfg.password;
+      _mPrefix.text = appCfg.prefix;
+      _mqttMsg = null;
+    });
+    _toast('Kredensial dari tab Pengaturan disalin');
+  }
+
+  Future<void> _saveMqttToEsp() async {
+    final host = _mHost.text
+        .trim()
+        .replaceFirst(RegExp(r'^(mqtts?|ssl|tls|https?|wss?)://'), '')
+        .replaceAll(RegExp(r'/+$'), '');
+    final port = int.tryParse(_mPort.text.trim()) ?? 8883;
+    final user = _mUser.text.trim();
+    final pass = _mPass.text;
+    final prefix = MqttConfig.cleanPrefix(_mPrefix.text);
+
+    if (host.isEmpty || prefix.isEmpty) {
+      _toast('Broker Host dan Topic Prefix wajib diisi');
+      return;
+    }
+    if (port < 1 || port > 65535) {
+      _toast('Port harus antara 1 - 65535');
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _mqttBusy = true;
+      _mqttMsg = null;
+    });
+
+    try {
+      final body = jsonEncode({
+        'mqtt_host': host,
+        'mqtt_port': port,
+        'mqtt_user': user,
+        'mqtt_pass': pass,
+        'mqtt_prefix': prefix,
+      });
+      final r = await _post(
+        '/mqtt',
+        body: body,
+        headers: {'Content-Type': 'application/json'},
+        sec: 8,
+      );
+      if (!mounted) return;
+      final ok = r.statusCode >= 200 && r.statusCode < 300;
+      setState(() {
+        _mqttOk = ok;
+        _mqttMsg = ok
+            ? 'Konfigurasi MQTT tersimpan di ESP32. ESP32 akan menyambung ke broker baru.'
+            : 'ESP32 menolak (HTTP ${r.statusCode}) ${r.body}';
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _mqttOk = false;
+          _mqttMsg = '${_errText(e)}\n$_netHint';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _mqttBusy = false);
+    }
+  }
+
   // ----------------------------------------------------------- Custom MAC ----
 
   static final RegExp _nonHex = RegExp(r'[^0-9A-F]');
   static final RegExp _hex12 = RegExp(r'^[0-9A-F]{12}$');
 
-  /// Normalisasi input (boleh ':' '-' atau tanpa pemisah) menjadi
-  /// format AA:BB:CC:DD:EE:FF. Return null jika bukan 12 digit hex.
   String? _normalizeMac(String raw) {
     final s = raw.toUpperCase().replaceAll(_nonHex, '');
     if (!_hex12.hasMatch(s)) return null;
     return [for (var i = 0; i < 12; i += 2) s.substring(i, i + 2)].join(':');
   }
 
-  /// Return pesan masalah jika MAC tidak valid untuk dipakai ESP32.
   String? _macProblem(String mac) {
     final first = int.parse(mac.substring(0, 2), radix: 16);
     if ((first & 1) == 1) {
@@ -2819,11 +2910,10 @@ class _DeveloperTabState extends State<DeveloperTab> {
     return null;
   }
 
-  /// Acak MAC unicast + locally administered (aman untuk custom MAC).
   void _randomMac() {
     final r = Random.secure();
     final b = List<int>.generate(6, (_) => r.nextInt(256));
-    b[0] = (b[0] & 0xFE) | 0x02; // unicast + locally administered
+    b[0] = (b[0] & 0xFE) | 0x02;
     final mac = b
         .map((e) => e.toRadixString(16).padLeft(2, '0').toUpperCase())
         .join(':');
@@ -3402,8 +3492,8 @@ class _DeveloperTabState extends State<DeveloperTab> {
             ),
           if (_bleOk && (_bleMsg ?? '').contains('AP_ON'))
             _msgBox(
-              'Hotspot "$kDevApSsid" aktif selama 5 menit. '
-              'Sambungkan WiFi HP ke "$kDevApSsid" (password sesuai firmware ESP32) '
+              'Hotspot "$kDevApSsid" aktif selama 15 menit. '
+              'Sambungkan WiFi HP ke "$kDevApSsid" (sandi: 12345678) '
               'lalu tekan Cek Koneksi Lokal.',
               Colors.lightBlueAccent,
               Icons.wifi_rounded,
@@ -3573,6 +3663,83 @@ class _DeveloperTabState extends State<DeveloperTab> {
               _wifiMsg!,
               _wifiOk ? kEmerald : const Color(0xFFF87171),
               _wifiOk ? Icons.check_circle_rounded : Icons.error_rounded,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _mqttCard() {
+    return _GlassCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _title(Icons.cloud_sync_rounded, 'Broker MQTT ESP32 (192.168.4.1)'),
+          const SizedBox(height: 6),
+          Text(
+            'Atur server EMQX / broker TLS yang digunakan ESP32 agar bebas '
+            'gonta-ganti broker langsung dari HP tanpa kompilasi ulang firmware.',
+            style: TextStyle(
+              color: alpha(Colors.white, 0.6),
+              fontSize: 12.5,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: 12),
+          _btn(
+            'Salin dari Tab Pengaturan Aplikasi',
+            Icons.content_copy_rounded,
+            _copyMqttFromApp,
+            primary: false,
+            color: kEmerald,
+          ),
+          const SizedBox(height: 12),
+          _wifiField(_mHost, 'MQTT Broker Host / URL', Icons.dns_rounded),
+          const SizedBox(height: 8),
+          TextField(
+            controller: _mPort,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            decoration: const InputDecoration(
+              labelText: 'Port TLS (umumnya 8883)',
+              prefixIcon: Icon(Icons.numbers_rounded),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _wifiField(_mUser, 'Username MQTT', Icons.person_rounded),
+          const SizedBox(height: 8),
+          _wifiField(
+            _mPass,
+            'Password MQTT',
+            Icons.lock_rounded,
+            obscure: !_mShowPass,
+            suffix: IconButton(
+              icon: Icon(
+                _mShowPass
+                    ? Icons.visibility_off_rounded
+                    : Icons.visibility_rounded,
+              ),
+              onPressed: () => setState(() => _mShowPass = !_mShowPass),
+            ),
+          ),
+          const SizedBox(height: 8),
+          _wifiField(
+            _mPrefix,
+            'Topic Prefix (mis. kebun_1)',
+            Icons.tag_rounded,
+          ),
+          const SizedBox(height: 12),
+          _btn(
+            'Simpan Broker MQTT ke ESP32',
+            Icons.save_rounded,
+            _saveMqttToEsp,
+            busy: _mqttBusy,
+          ),
+          if (_mqttMsg != null)
+            _msgBox(
+              _mqttMsg!,
+              _mqttOk ? kEmerald : const Color(0xFFF87171),
+              _mqttOk ? Icons.check_circle_rounded : Icons.error_rounded,
             ),
         ],
       ),
@@ -3895,6 +4062,8 @@ class _DeveloperTabState extends State<DeveloperTab> {
               _bleCard(),
               const SizedBox(height: 14),
               _wifiCard(),
+              const SizedBox(height: 14),
+              _mqttCard(),
               const SizedBox(height: 14),
               _macCard(),
               const SizedBox(height: 14),
